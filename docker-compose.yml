@@ -1,0 +1,9 @@
+# Local MongoDB for development:  docker compose up -d
+# then set MONGODB_URI=mongodb://localhost:27017 in .env and restart the server.
+services:
+  mongo:
+    image: mongo:8
+    ports: ["27017:27017"]
+    volumes: ["synq-mongo:/data/db"]
+volumes:
+  synq-mongo:

@@ -1,0 +1,250 @@
+import { io, type Socket } from 'socket.io-client';
+import { Replica, type Op } from '@synq/crdt';
+import type { PersistStore } from './persist';
+
+export type Status = 'connecting' | 'online' | 'offline';
+
+/** One line of the client-side activity feed. */
+export interface FeedItem {
+  at: number;
+  kind: 'local' | 'remote' | 'acked' | 'buffered' | 'system' | 'error';
+  text: string;
+}
+
+export interface SyncOptions {
+  url: string;
+  docId: string;
+  replicaId: string;
+  store: PersistStore;
+  /** How often the client reports its state hash to the server (convergence dashboard). 0 = never. */
+  reportEveryMs?: number;
+}
+
+interface AckResult { ok: boolean; seq?: number; duplicate?: boolean; error?: string; ops?: { seq: number; op: Op }[] }
+
+/**
+ * One collaborating client: a CRDT replica + a Socket.io connection + an offline outbox.
+ *
+ *  local edit  -> apply to replica at once -> save to outbox -> send to server when online -> server acks -> outbox cleared
+ *  remote op   -> apply to replica (merge) -> persisted
+ *  go offline  -> edits keep working and queue in the outbox (IndexedDB)
+ *  reconnect   -> join with lastSeq (fetch missed ops), then flush the outbox   (FR8, FR9)
+ */
+export class SyncClient {
+  readonly replica: Replica;
+  status: Status = 'offline';
+  presence = 0;
+  peers: string[] = [];
+  /** What the other users are editing right now: replicaId -> item or cell id. */
+  cursors: Record<string, string | null> = {};
+  lastSeq = 0;
+  outbox: Op[] = [];
+  feed: FeedItem[] = [];
+  rtts: number[] = [];
+  acked = 0;
+  duplicatesIgnored = 0;
+  /** Remote operations received (not counting duplicates). */
+  received = 0;
+  version = 0;
+
+  private socket?: Socket;
+  private listeners = new Set<() => void>();
+  private flushing = false;
+  private reportTimer?: ReturnType<typeof setInterval>;
+  private wantOnline = true;
+  private disposed = false;
+  readonly key: string;
+
+  constructor(public opts: SyncOptions) {
+    this.replica = new Replica(opts.replicaId);
+    this.key = `${opts.docId}::${opts.replicaId}`;
+  }
+
+  // ── React integration ──
+  subscribe = (l: () => void) => { this.listeners.add(l); return () => { this.listeners.delete(l); }; };
+  getVersion = () => this.version;
+  private changed() { this.version++; for (const l of this.listeners) l(); }
+  private log(kind: FeedItem['kind'], text: string) {
+    this.feed.push({ at: Date.now(), kind, text });
+    if (this.feed.length > 120) this.feed.shift();
+  }
+
+  get avgRtt(): number | null {
+    return this.rtts.length ? this.rtts.reduce((a, b) => a + b, 0) / this.rtts.length : null;
+  }
+  get isOnline() { return this.status === 'online'; }
+  /** True unless the user switched this client to offline mode. */
+  get wantsOnline() { return this.wantOnline; }
+
+  /** Restore persisted state (works offline after a reload), then connect. */
+  async start(): Promise<void> {
+    const s = this.opts.store;
+    const ops = await s.loadOps(this.key);
+    this.replica.applyAll(ops);
+    this.outbox = await s.loadOutbox(this.key);
+    this.lastSeq = await s.getLastSeq(this.key);
+    if (ops.length) this.log('system', `restored ${ops.length} operation(s) from local storage (${this.outbox.length} waiting to be sent)`);
+    this.changed();
+    if (this.wantOnline) this.connect();
+  }
+
+  setOnline(on: boolean): void {
+    this.wantOnline = on;
+    if (on) this.connect();
+    else {
+      this.log('system', 'went offline: edits are kept in the outbox');
+      this.socket?.disconnect();
+      this.status = 'offline';
+      this.peers = [];
+      this.cursors = {};
+      this.stopReports();
+      this.changed();
+    }
+  }
+
+  /** Make a local edit. `fn` calls one of the replica's editing methods and returns the operation. */
+  async mutate(fn: (r: Replica) => Op): Promise<Op> {
+    const op = fn(this.replica);
+    this.outbox.push(op);
+    this.log('local', `${describe(op)}  [${op.id}]`);
+    this.changed();
+    await this.opts.store.saveOp(this.key, op);
+    await this.opts.store.addOutbox(this.key, op);
+    void this.flush();
+    return op;
+  }
+
+  /** Tell the other users which item or cell this user is editing (null = none). */
+  setCursor(itemId: string | null): void {
+    if (this.socket?.connected) this.socket.emit('cursor', { itemId });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopReports();
+    this.socket?.disconnect();
+    this.listeners.clear();
+  }
+
+  // ── networking ──
+  private connect(): void {
+    if (this.disposed || this.socket?.connected) return;
+    this.status = 'connecting';
+    this.changed();
+    if (!this.socket) {
+      const socket = io(this.opts.url, { transports: ['websocket'], reconnection: true, reconnectionDelay: 500, reconnectionDelayMax: 3000 });
+      this.socket = socket;
+      socket.on('connect', () => void this.onConnect());
+      socket.on('disconnect', () => {
+        if (this.disposed) return;
+        this.status = this.wantOnline ? 'connecting' : 'offline';
+        this.peers = [];
+        this.cursors = {};
+        this.stopReports();
+        this.log('system', 'connection lost');
+        this.changed();
+      });
+      socket.on('connect_error', () => { if (this.status !== 'offline') { this.status = this.wantOnline ? 'connecting' : 'offline'; this.changed(); } });
+      socket.on('presence', (p: { count: number; peers?: string[] }) => {
+        this.presence = p.count;
+        this.peers = (p.peers ?? []).filter((x) => x !== this.opts.replicaId);
+        for (const id of Object.keys(this.cursors)) if (!this.peers.includes(id)) delete this.cursors[id];
+        this.changed();
+      });
+      socket.on('cursor', (m: { replicaId: string; itemId: string | null }) => { this.cursors[m.replicaId] = m.itemId; this.changed(); });
+      socket.on('op', (m: { op: Op; seq: number }) => void this.onRemote(m.op, m.seq));
+    } else {
+      this.socket.connect();
+    }
+  }
+
+  private emit(ev: string, payload: unknown, timeoutMs = 5000): Promise<AckResult> {
+    return new Promise((resolve) => {
+      if (!this.socket?.connected) return resolve({ ok: false, error: 'offline' });
+      this.socket.timeout(timeoutMs).emit(ev, payload, (err: Error | null, res: AckResult) => resolve(err ? { ok: false, error: 'timeout' } : res));
+    });
+  }
+
+  private async onConnect(): Promise<void> {
+    const res = await this.emit('join', { docId: this.opts.docId, replicaId: this.opts.replicaId, lastSeq: this.lastSeq });
+    if (!res.ok) { this.log('error', `join failed: ${res.error}`); this.changed(); return; }
+    let merged = 0;
+    for (const s of res.ops ?? []) {
+      const before = this.replica.log.length;
+      this.replica.apply(s.op);
+      if (this.replica.log.length > before) merged++;
+      await this.opts.store.saveOp(this.key, s.op);
+      this.lastSeq = Math.max(this.lastSeq, s.seq);
+    }
+    await this.opts.store.setLastSeq(this.key, this.lastSeq);
+    this.status = 'online';
+    this.log('system', `joined "${this.opts.docId}": replayed ${res.ops?.length ?? 0} operation(s) from the server log (${merged} new)`);
+    this.changed();
+    this.startReports();
+    void this.flush();
+  }
+
+  private async onRemote(op: Op, seq: number): Promise<void> {
+    const before = this.replica.log.length;
+    const result = this.replica.apply(op);
+    if (result === 'duplicate') this.duplicatesIgnored++;
+    else this.received++;
+    this.lastSeq = Math.max(this.lastSeq, seq);
+    const released = this.replica.log.length - before > 1 ? '  (+ buffered ops released)' : '';
+    this.log(result === 'pending' ? 'buffered' : 'remote', `${describe(op)}  [${op.id}]${result === 'pending' ? '  (waiting for a dependency)' : released}`);
+    this.changed();
+    await this.opts.store.saveOp(this.key, op);
+    await this.opts.store.setLastSeq(this.key, this.lastSeq);
+  }
+
+  private async flush(): Promise<void> {
+    if (this.flushing) return;
+    this.flushing = true;
+    try {
+      while (this.outbox.length && this.status === 'online') {
+        const op = this.outbox[0];
+        const t0 = performance.now();
+        const res = await this.emit('op', { op });
+        if (!res.ok && (res.error === 'offline' || res.error === 'timeout')) break; // retry after reconnect
+        if (res.ok) {
+          this.rtts.push(performance.now() - t0);
+          if (this.rtts.length > 30) this.rtts.shift();
+          this.acked++;
+          this.lastSeq = Math.max(this.lastSeq, res.seq ?? 0);
+          this.log('acked', `server accepted ${op.id} as #${res.seq}${res.duplicate ? ' (duplicate)' : ''}`);
+        } else {
+          this.log('error', `server rejected ${op.id}: ${res.error}`);
+        }
+        this.outbox.shift();
+        await this.opts.store.removeOutbox(this.key, op.id);
+        await this.opts.store.setLastSeq(this.key, this.lastSeq);
+        this.changed();
+      }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  private startReports(): void {
+    this.stopReports();
+    const every = this.opts.reportEveryMs ?? 1500;
+    if (!every) return;
+    const send = () => { if (this.socket?.connected) this.socket.emit('report', { hash: this.replica.stateHash(), opCount: this.replica.log.length, pending: this.outbox.length, rttMs: this.avgRtt }); };
+    send();
+    this.reportTimer = setInterval(send, every);
+  }
+  private stopReports(): void { if (this.reportTimer) clearInterval(this.reportTimer); this.reportTimer = undefined; }
+}
+
+/** Short human description of an operation. */
+export function describe(op: Op): string {
+  switch (op.t) {
+    case 'ins': return `insert ${op.kind}${op.text ? ` "${op.text}"` : ''} after ${op.origin ?? 'start'}`;
+    case 'del': return `delete ${op.target}`;
+    case 'txt': return `set text of ${op.target} to "${op.text}"`;
+    case 'cell': return `set cell (${op.row}, ${op.col}) = "${op.value}"`;
+  }
+}
+
+/** "alice-x7k2" -> "alice" (display name of a replica). */
+export const displayName = (replicaId: string) => replicaId.replace(/-[a-z0-9]{4}$/, '');

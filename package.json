@@ -1,0 +1,22 @@
+{
+  "name": "synq",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Synq - real-time collaborative editor for structured/nested data with a from-scratch CRDT engine",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c blue,magenta \"npm start -w @synq/server\" \"npm run dev -w @synq/client\"",
+    "start": "npm start -w @synq/server",
+    "build": "npm run build -w @synq/client",
+    "start:all": "npm run build && npm start",
+    "demo": "npm run demo -w @synq/server",
+    "test": "npm test --workspaces",
+    "test:consistency": "npm run test:consistency -w @synq/crdt",
+    "typecheck": "npm run typecheck --workspaces"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.7"
+  }
+}
