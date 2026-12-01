@@ -15,13 +15,15 @@ export interface DocActions {
   setCell(gridId: string, rowId: string, colId: string, value: string): void;
   /** Tell the other users what this user is editing (item id or "grid|row|col"), or null. */
   cursor?(id: string | null): void;
+  /** Move an item (and everything inside it) to position `index` of the list `seq`. */
+  move?(id: string, seq: string, index: number): void;
 }
 
 /** item or cell id -> names of the other users who are editing it right now */
 export type Cursors = Record<string, string[]>;
 export const cellKey = (g: string, r: string, c: string) => `${g}|${r}|${c}`;
 
-interface TreeProps { nodes: FullNode[]; seq: string; showIds: boolean; showDeleted: boolean; actions?: DocActions; cursors?: Cursors }
+interface TreeProps { nodes: FullNode[]; seq: string; showIds: boolean; showDeleted: boolean; actions?: DocActions; cursors?: Cursors; /** the list that contains this list's owner item, and the owner's position in it (for "outdent") */ outer?: { seq: string; index: number } }
 
 const Chip = ({ children, tone = 'slate' }: { children: string; tone?: 'slate' | 'red' }) => (
   <motion.span initial={{ opacity: 0 }} animate={{ opacity: 1 }} className={`mono rounded px-1 text-[10px] ${tone === 'red' ? 'bg-red-50 text-red-600' : 'bg-slate-100 text-slate-500'}`}>{children}</motion.span>
@@ -74,7 +76,7 @@ function ReadText({ value, deleted }: { value: string; deleted?: boolean }) {
 }
 
 /** Renders a document (nested lists and tables). With `actions` it is editable; without, read-only. */
-export function DocTree({ nodes, seq, showIds, showDeleted, actions, cursors }: TreeProps) {
+export function DocTree({ nodes, seq, showIds, showDeleted, actions, cursors, outer }: TreeProps) {
   const visible = nodes.filter((n) => !n.deleted);
   const shown = showDeleted ? nodes : visible;
   return (
@@ -108,7 +110,11 @@ export function DocTree({ nodes, seq, showIds, showDeleted, actions, cursors }: 
                       <span className="flex gap-1 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
                         <Btn tone="ghost" title="Add an item below" onClick={() => actions.addItem(seq, idx + 1)}>+ item</Btn>
                         <Btn tone="ghost" title="Add a nested sub-item" onClick={() => actions.addChild(n.id)}>+ child</Btn>
-                        <Btn tone="ghost" title="Delete (becomes a tombstone)" onClick={() => actions.remove(n.id)}>delete</Btn>
+                        {actions.move && idx > 0 && <Btn tone="ghost" title="Move up" onClick={() => actions.move!(n.id, seq, idx - 1)}>↑</Btn>}
+                        {actions.move && idx < visible.length - 1 && <Btn tone="ghost" title="Move down" onClick={() => actions.move!(n.id, seq, idx + 2)}>↓</Btn>}
+                        {actions.move && idx > 0 && visible[idx - 1].kind === 'text' && <Btn tone="ghost" title="Indent: make this a sub-item of the item above" onClick={() => actions.move!(n.id, visible[idx - 1].id, visible[idx - 1].children.filter((c) => !c.deleted).length)}>→</Btn>}
+                        {actions.move && outer && <Btn tone="ghost" title="Outdent: move out of its parent" onClick={() => actions.move!(n.id, outer.seq, outer.index + 1)}>←</Btn>}
+                        <Btn tone="ghost" title="Delete (can be undone)" onClick={() => actions.remove(n.id)}>delete</Btn>
                       </span>
                     )}
                   </div>
@@ -117,7 +123,7 @@ export function DocTree({ nodes, seq, showIds, showDeleted, actions, cursors }: 
                 )}
                 {n.kind === 'text' && n.children.length > 0 && (
                   <div className="ml-5 border-l-2 border-slate-200 pl-2">
-                    <DocTree nodes={n.children} seq={n.id} showIds={showIds} showDeleted={showDeleted} actions={actions} cursors={cursors} />
+                    <DocTree nodes={n.children} seq={n.id} showIds={showIds} showDeleted={showDeleted} actions={actions} cursors={cursors} outer={{ seq, index: idx }} />
                   </div>
                 )}
               </motion.li>

@@ -11,23 +11,29 @@ for (const f of ['.env', '../../.env']) {
 }
 
 import { createSynqServer } from './app';
-import { MongoOpStore } from './mongoStore';
+import { connectMongoStores } from './mongoStore';
+import type { DocStore, MetricStore, UserStore } from './accounts';
 import { MemoryOpStore, type OpStore } from './store';
 
 const port = Number(process.env.PORT ?? 4000);
 const uri = process.env.MONGODB_URI || undefined;
 
 let store: OpStore;
+let users: UserStore | undefined;
+let docs: DocStore | undefined;
+let metrics: MetricStore | undefined;
 if (uri) {
-  store = await MongoOpStore.connect(uri, process.env.MONGODB_DB ?? 'synq');
-  console.log('[synq] op log: MongoDB');
+  ({ ops: store, users, docs, metrics } = await connectMongoStores(uri, process.env.MONGODB_DB ?? 'synq'));
+  console.log('[synq] storage: MongoDB (operations, counters, users, documents, metrics)');
 } else {
   store = new MemoryOpStore();
-  console.log('[synq] op log: in-memory (set MONGODB_URI to persist)');
+  console.log('[synq] storage: in-memory (set MONGODB_URI to persist accounts, documents and the op log)');
 }
 
 const staticDir = path.resolve(process.cwd(), process.env.CLIENT_DIST ?? '../client/dist');
-const server = createSynqServer({ store, corsOrigin: process.env.CORS_ORIGIN ?? '*', staticDir });
+const jwtSecret = process.env.JWT_SECRET;
+if (!jwtSecret) console.warn('[synq] JWT_SECRET is not set: using a random secret, so everyone is signed out whenever the server restarts. Set JWT_SECRET (32+ random characters) in production.');
+const server = createSynqServer({ store, users, docs, metrics, jwtSecret, corsOrigin: process.env.CORS_ORIGIN ?? '*', staticDir });
 await server.listen(port);
 console.log(`[synq] server listening on http://localhost:${port}`);
 

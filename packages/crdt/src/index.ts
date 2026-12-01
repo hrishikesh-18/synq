@@ -8,3 +8,4 @@ export { sha256Hex } from './sha256';
 export { rng, shuffle, sync, syncAll, randomEdit, uniqueOps } from './testkit';
 export { runAdversarial, runAdversarialSeed } from './adversarial';
 export type { AdversarialResult } from './adversarial';
+export { compactableOps } from './compact';

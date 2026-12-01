@@ -18,9 +18,18 @@ export interface SyncOptions {
   store: PersistStore;
   /** How often the client reports its state hash to the server (convergence dashboard). 0 = never. */
   reportEveryMs?: number;
+  /** Login token. Required for documents that belong to accounts. */
+  token?: string;
+  /** Called when the server refuses the token (expired or invalid): the app signs the user out. */
+  onAuthError?: () => void;
 }
 
-interface AckResult { ok: boolean; seq?: number; duplicate?: boolean; error?: string; ops?: { seq: number; op: Op }[] }
+export type DocRole = 'owner' | 'editor' | 'viewer';
+export interface Person { replicaId: string; userId: string | null; name: string; role: DocRole | null }
+/** Something a user did, with how to take it back and do it again (undo/redo is per user: only your own actions). */
+export interface UndoEntry { label: string; undo: (r: Replica) => Op[]; redo: (r: Replica) => Op[] }
+
+interface AckResult { ok: boolean; seq?: number; duplicate?: boolean; error?: string; ops?: { seq: number; op: Op }[]; role?: DocRole }
 
 /**
  * One collaborating client: a CRDT replica + a Socket.io connection + an offline outbox.
@@ -35,6 +44,16 @@ export class SyncClient {
   status: Status = 'offline';
   presence = 0;
   peers: string[] = [];
+  /** Everyone in the document right now (names come from their accounts). */
+  people: Person[] = [];
+  /** Your role in this document (viewers are read-only). Anonymous demo documents give 'editor'. */
+  role: DocRole | null = null;
+  /** Set when the server removed you from the document (access revoked, document deleted). */
+  kickedReason: string | null = null;
+  /** The last error the server gave for a join or an operation (e.g. read-only). */
+  lastError: string | null = null;
+  undoStack: UndoEntry[] = [];
+  redoStack: UndoEntry[] = [];
   /** What the other users are editing right now: replicaId -> item or cell id. */
   cursors: Record<string, string | null> = {};
   lastSeq = 0;
@@ -102,16 +121,59 @@ export class SyncClient {
     }
   }
 
+  get readOnly() { return this.role === 'viewer' || this.kickedReason !== null; }
+  get canUndo() { return this.undoStack.length > 0 && !this.readOnly; }
+  get canRedo() { return this.redoStack.length > 0 && !this.readOnly; }
+
   /** Make a local edit. `fn` calls one of the replica's editing methods and returns the operation. */
   async mutate(fn: (r: Replica) => Op): Promise<Op> {
-    const op = fn(this.replica);
-    this.outbox.push(op);
-    this.log('local', `${describe(op)}  [${op.id}]`);
+    return (await this.mutateMany((r) => [fn(r)]))[0];
+  }
+
+  /** Several operations that belong together (one user action). */
+  async mutateMany(fn: (r: Replica) => Op[]): Promise<Op[]> {
+    if (this.readOnly) throw new Error('read-only');
+    const ops = fn(this.replica);
+    for (const op of ops) {
+      this.outbox.push(op);
+      this.log('local', `${describe(op)}  [${op.id}]`);
+    }
     this.changed();
-    await this.opts.store.saveOp(this.key, op);
-    await this.opts.store.addOutbox(this.key, op);
+    for (const op of ops) {
+      await this.opts.store.saveOp(this.key, op);
+      await this.opts.store.addOutbox(this.key, op);
+    }
     void this.flush();
-    return op;
+    return ops;
+  }
+
+  /** Make an edit that can be undone. `entry` says how to take it back and redo it. */
+  async act(fn: (r: Replica) => Op[], entry: (ops: Op[]) => Omit<UndoEntry, 'redo'> & { redo?: UndoEntry['redo'] }): Promise<Op[]> {
+    const ops = await this.mutateMany(fn);
+    const e = entry(ops);
+    this.undoStack.push({ label: e.label, undo: e.undo, redo: e.redo ?? ((r) => ops.map((o) => redoOf(r, o))) });
+    if (this.undoStack.length > 200) this.undoStack.shift();
+    this.redoStack = [];
+    this.changed();
+    return ops;
+  }
+
+  async undo(): Promise<void> {
+    const e = this.undoStack.pop();
+    if (!e || this.readOnly) return;
+    await this.mutateMany((r) => e.undo(r));
+    this.redoStack.push(e);
+    this.log('system', `undo: ${e.label}`);
+    this.changed();
+  }
+
+  async redo(): Promise<void> {
+    const e = this.redoStack.pop();
+    if (!e || this.readOnly) return;
+    await this.mutateMany((r) => e.redo(r));
+    this.undoStack.push(e);
+    this.log('system', `redo: ${e.label}`);
+    this.changed();
   }
 
   /** Tell the other users which item or cell this user is editing (null = none). */
@@ -132,7 +194,10 @@ export class SyncClient {
     this.status = 'connecting';
     this.changed();
     if (!this.socket) {
-      const socket = io(this.opts.url, { transports: ['websocket'], reconnection: true, reconnectionDelay: 500, reconnectionDelayMax: 3000 });
+      const socket = io(this.opts.url, {
+        transports: ['websocket'], reconnection: true, reconnectionDelay: 500, reconnectionDelayMax: 3000,
+        auth: this.opts.token ? { token: this.opts.token } : undefined,
+      });
       this.socket = socket;
       socket.on('connect', () => void this.onConnect());
       socket.on('disconnect', () => {
@@ -144,8 +209,19 @@ export class SyncClient {
         this.log('system', 'connection lost');
         this.changed();
       });
-      socket.on('connect_error', () => { if (this.status !== 'offline') { this.status = this.wantOnline ? 'connecting' : 'offline'; this.changed(); } });
-      socket.on('presence', (p: { count: number; peers?: string[] }) => {
+      socket.on('connect_error', (err: Error) => {
+        if (err.message === 'invalid token') { this.opts.onAuthError?.(); socket.disconnect(); this.status = 'offline'; this.changed(); return; }
+        if (this.status !== 'offline') { this.status = this.wantOnline ? 'connecting' : 'offline'; this.changed(); }
+      });
+      socket.on('kicked', (m: { reason?: string }) => {
+        this.kickedReason = m.reason ?? 'you no longer have access';
+        this.log('error', this.kickedReason);
+        this.changed();
+      });
+      socket.on('presence', (p: { count: number; peers?: string[]; people?: Person[] }) => {
+        this.people = p.people ?? [];
+        const me = this.people.find((x) => x.replicaId === this.opts.replicaId);
+        if (me?.role && me.role !== this.role) { this.role = me.role; this.log('system', `your role is now ${me.role}`); }
         this.presence = p.count;
         this.peers = (p.peers ?? []).filter((x) => x !== this.opts.replicaId);
         for (const id of Object.keys(this.cursors)) if (!this.peers.includes(id)) delete this.cursors[id];
@@ -167,7 +243,10 @@ export class SyncClient {
 
   private async onConnect(): Promise<void> {
     const res = await this.emit('join', { docId: this.opts.docId, replicaId: this.opts.replicaId, lastSeq: this.lastSeq });
-    if (!res.ok) { this.log('error', `join failed: ${res.error}`); this.changed(); return; }
+    if (!res.ok) { this.lastError = res.error ?? 'join failed'; this.log('error', `join failed: ${res.error}`); this.changed(); return; }
+    this.lastError = null;
+    this.kickedReason = null;
+    this.role = res.role ?? 'editor';
     let merged = 0;
     for (const s of res.ops ?? []) {
       const before = this.replica.log.length;
@@ -213,6 +292,7 @@ export class SyncClient {
           this.lastSeq = Math.max(this.lastSeq, res.seq ?? 0);
           this.log('acked', `server accepted ${op.id} as #${res.seq}${res.duplicate ? ' (duplicate)' : ''}`);
         } else {
+          this.lastError = res.error ?? null;
           this.log('error', `server rejected ${op.id}: ${res.error}`);
         }
         this.outbox.shift();
@@ -241,6 +321,7 @@ export function describe(op: Op): string {
   switch (op.t) {
     case 'ins': return `insert ${op.kind}${op.text ? ` "${op.text}"` : ''} after ${op.origin ?? 'start'}`;
     case 'del': return `delete ${op.target}`;
+    case 'res': return `restore ${op.target}`;
     case 'txt': return `set text of ${op.target} to "${op.text}"`;
     case 'cell': return `set cell (${op.row}, ${op.col}) = "${op.value}"`;
   }
@@ -248,3 +329,14 @@ export function describe(op: Op): string {
 
 /** "alice-x7k2" -> "alice" (display name of a replica). */
 export const displayName = (replicaId: string) => replicaId.replace(/-[a-z0-9]{4}$/, '');
+
+/** Redo of an op that was already created once: re-do its effect with a fresh id (a new, later operation). */
+function redoOf(r: Replica, op: Op): Op {
+  switch (op.t) {
+    case 'del': return r.remove(op.target);
+    case 'res': return r.restore(op.target);
+    case 'txt': return r.setText(op.target, op.text);
+    case 'cell': return r.setCell(op.grid, op.row, op.col, op.value);
+    case 'ins': return r.restore(op.id);
+  }
+}
