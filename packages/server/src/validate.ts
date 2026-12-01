@@ -2,7 +2,7 @@ import { parseId, type Op } from '@synq/crdt';
 
 export class ValidationError extends Error {}
 
-const ID_RE = /^\d{1,15}@[A-Za-z0-9_-]{1,64}$/;
+const ID_RE = /^\d{1,12}@[A-Za-z0-9_-]{1,64}$/;
 const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const KINDS = new Set(['text', 'grid', 'row', 'col']);
 const MAX_TEXT = 10_000;
@@ -48,6 +48,8 @@ export function validateOp(x: unknown): Op {
     }
     case 'del':
       return { t: 'del', id: opId, target: id(o.target, 'target') };
+    case 'res':
+      return { t: 'res', id: opId, target: id(o.target, 'target') };
     case 'txt':
       return { t: 'txt', id: opId, target: id(o.target, 'target'), text: str(o.text, 'text', MAX_TEXT) };
     case 'cell':

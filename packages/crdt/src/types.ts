@@ -27,6 +27,12 @@ export interface DeleteOp {
   id: OpId;
   target: OpId;
 }
+/** Restore a tombstoned element (undo of a delete). Deleted-ness is a last-writer-wins flag: del and res race by op id. */
+export interface RestoreOp {
+  t: 'res';
+  id: OpId;
+  target: OpId;
+}
 /** Last-writer-wins assignment of an item's text. */
 export interface TextOp {
   t: 'txt';
@@ -43,7 +49,7 @@ export interface CellOp {
   col: OpId;
   value: string;
 }
-export type Op = InsertOp | DeleteOp | TextOp | CellOp;
+export type Op = InsertOp | DeleteOp | RestoreOp | TextOp | CellOp;
 
 /** 'applied' = integrated now, 'pending' = buffered until its dependency arrives, 'duplicate' = already seen. */
 export type ApplyResult = 'applied' | 'pending' | 'duplicate';

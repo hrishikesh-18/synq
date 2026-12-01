@@ -1,6 +1,7 @@
 import { MongoClient, type Collection } from 'mongodb';
 import type { Op } from '@synq/crdt';
 import type { OpStore, StoredOp } from './store';
+import type { DocMeta, DocStore, MetricSnapshot, MetricStore, User, UserStore } from './accounts';
 
 interface OpDoc {
   docId: string;
@@ -28,6 +29,10 @@ export class MongoOpStore implements OpStore {
   static async connect(uri: string, dbName = 'synq'): Promise<MongoOpStore> {
     const client = new MongoClient(uri);
     await client.connect();
+    return MongoOpStore.fromClient(client, dbName);
+  }
+
+  static async fromClient(client: MongoClient, dbName = 'synq'): Promise<MongoOpStore> {
     const db = client.db(dbName);
     const ops = db.collection<OpDoc>('operations');
     const counters = db.collection<{ _id: string; seq: number }>('counters');
@@ -69,7 +74,66 @@ export class MongoOpStore implements OpStore {
     return rows.map((r) => ({ docId: r._id, lastSeq: r.seq }));
   }
 
+  async deleteOps(docId: string, opIds: string[]) {
+    if (!opIds.length) return 0;
+    const res = await this.ops.deleteMany({ docId, opId: { $in: opIds } });
+    return res.deletedCount;
+  }
+
+  async deleteDoc(docId: string) {
+    await this.ops.deleteMany({ docId });
+    await this.counters.deleteOne({ _id: docId });
+  }
+
   async close() {
     await this.client.close();
   }
+}
+
+/** Everything the server keeps in MongoDB: operations + counters + users + documents + metrics. */
+export async function connectMongoStores(uri: string, dbName = 'synq') {
+  const client = new MongoClient(uri);
+  await client.connect();
+  const db = client.db(dbName);
+
+  const userCol = db.collection<User & { _id: string }>('users');
+  await userCol.createIndex({ email: 1 }, { unique: true });
+  const users: UserStore = {
+    async create(u) {
+      try { await userCol.insertOne({ ...u, _id: u.id }); return true; }
+      catch (e) { if ((e as { code?: number }).code === 11000) return false; throw e; }
+    },
+    async byEmail(email) { const d = await userCol.findOne({ email }); return d ? strip(d) : null; },
+    async byId(id) { const d = await userCol.findOne({ _id: id }); return d ? strip(d) : null; },
+    async byIds(ids) { return (await userCol.find({ _id: { $in: ids } }).toArray()).map(strip); },
+  };
+
+  const docCol = db.collection<DocMeta & { _id: string }>('documents');
+  await docCol.createIndex({ ownerId: 1 });
+  await docCol.createIndex({ 'members.userId': 1 });
+  const docs: DocStore = {
+    async create(d) { await docCol.insertOne({ ...d, _id: d.id }); },
+    async get(id) { const d = await docCol.findOne({ _id: id }); return d ? strip(d) : null; },
+    async listForUser(userId) {
+      return (await docCol.find({ $or: [{ ownerId: userId }, { 'members.userId': userId }] }).sort({ updatedAt: -1 }).toArray()).map(strip);
+    },
+    async update(id, patch) { await docCol.updateOne({ _id: id }, { $set: patch }); },
+    async delete(id) { await docCol.deleteOne({ _id: id }); },
+    async allIds() { return (await docCol.find({}, { projection: { _id: 1 } }).toArray()).map((d) => d._id); },
+  };
+
+  const metricCol = db.collection<MetricSnapshot>('metrics');
+  await metricCol.createIndex({ at: -1 });
+  const metrics: MetricStore = {
+    async save(s) { await metricCol.insertOne({ ...s }); },
+    async recent(limit) { return (await metricCol.find({}, { projection: { _id: 0 } }).sort({ at: -1 }).limit(limit).toArray()).reverse(); },
+  };
+
+  const ops = await MongoOpStore.fromClient(client, dbName);
+  return { ops, users, docs, metrics };
+}
+
+function strip<T extends { _id: string }>(d: T): Omit<T, '_id'> {
+  const { _id: _unused, ...rest } = d;
+  return rest;
 }

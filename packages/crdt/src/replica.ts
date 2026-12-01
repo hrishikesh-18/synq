@@ -51,6 +51,8 @@ export class Replica {
   private elems = new Map<OpId, { seq: string; elem: Elem }>();
   private texts = new Map<OpId, Reg>();
   private cells = new Map<string, Reg>();
+  /** Stamp (op id) of the latest del/res applied to each element: the highest stamp decides deleted or alive. */
+  private delStamps = new Map<OpId, OpId>();
 
   constructor(id: string) {
     assertReplicaId(id);
@@ -80,6 +82,11 @@ export class Replica {
   /** Tombstone-delete an item, row or column. */
   remove(target: OpId): Op {
     return this.commit({ t: 'del', id: this.nextId(), target });
+  }
+
+  /** Bring a deleted item, row or column back (used by undo). */
+  restore(target: OpId): Op {
+    return this.commit({ t: 'res', id: this.nextId(), target });
   }
 
   setText(target: OpId, text: string): Op {
@@ -115,6 +122,22 @@ export class Replica {
   /** Ids of the visible (non-deleted) elements of a sequence, in document order. */
   visibleIds(seq: string): OpId[] {
     return this.seqs.get(seq)?.visible().map((e) => e.id) ?? [];
+  }
+
+  /** Current text of an item ('' if none). */
+  getText(id: OpId): string {
+    return this.texts.get(id)?.value ?? '';
+  }
+
+  /** Current value of a grid cell ('' if none). */
+  getCell(grid: OpId, row: OpId, col: OpId): string {
+    return this.cells.get(cellKey(grid, row, col))?.value ?? '';
+  }
+
+  /** True when the element exists here and is not tombstoned. */
+  isAlive(id: OpId): boolean {
+    const e = this.elems.get(id);
+    return !!e && !e.elem.deleted;
   }
 
   /** The rendered document tree. */
@@ -209,10 +232,15 @@ export class Replica {
         if (op.text) this.writeReg(this.texts, op.id, op.id, op.text);
         break;
       }
-      case 'del': {
+      case 'del':
+      case 'res': {
         const t = this.elems.get(op.target);
         if (!t) return false;
-        t.elem.deleted = true;
+        const cur = this.delStamps.get(op.target);
+        if (!cur || compareIds(op.id, cur) > 0) {
+          this.delStamps.set(op.target, op.id);
+          t.elem.deleted = op.t === 'del';
+        }
         break;
       }
       case 'txt':

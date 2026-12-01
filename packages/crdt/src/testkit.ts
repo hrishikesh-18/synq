@@ -56,6 +56,8 @@ export function randomEdit(r: Replica, rnd: () => number): Op | undefined {
     return undefined;
   }
   if (roll < 0.86 && items.length) return r.setText(pick(items).id, 'edit' + Math.floor(rnd() * 1000));
+  const tombstones = els.filter((e) => e.deleted);
+  if (tombstones.length && rnd() < 0.3) return r.restore(pick(tombstones).id);
   const deletable = els.filter((e) => !e.deleted);
   return deletable.length ? r.remove(pick(deletable).id) : undefined;
 }

@@ -83,14 +83,39 @@ npm run demo                # two users edit concurrently; prints "Converged: tr
 | server | 18 (+3 MongoDB log tests that run only when `TEST_MONGODB_URI` is set) |
 | client | 35 (offline outbox and reconnect against the real server, IndexedDB, conflict scenarios and explanations, UI tests for every tab including the Operation Journey) |
 
+## Accounts, sharing and real-time collaboration
+
+* **Sign up / sign in** (`#/`): passwords are hashed with scrypt, sessions are signed JWTs (HS256, 7 days). Sockets authenticate with the same token.
+* **Documents** (`#/`): create, rename, delete. Each document has an owner and members with a role: **owner**, **editor**, **viewer**.
+* **Sharing**: invite a registered user by email, or turn on a share link (`#/join/<doc>/<token>`) as viewer or editor. Changing a role or removing a person takes effect immediately on their open connection.
+* **Real-time editing** (`#/d/<doc>`): one editor per person on any device; live presence avatars and per-item "who is editing" markers; viewers receive changes live but cannot send operations (enforced on the server).
+* **Undo / redo** (Ctrl+Z, Ctrl+Shift+Z): per user, covers add, delete, text, cell and move. Deletes are a last-writer-wins flag, so "restore" is an ordinary operation that syncs and converges.
+* **Move** (up, down, indent, outdent): copies the item with everything inside it to the new place and tombstones the old one, as one undoable group.
+* **Log compaction** (owner, "Compact log"): removes operations that can no longer change the document (superseded text/cell writes, cancelled deletes) from the stored log. The server checks the state hash is identical before and after.
+* **Research demos** (`#/demo`): the Alice and Bob simulation, Conflict Lab, Journey, Server Inspector, Dashboard, Adversarial tests and the Yjs benchmark. They use the open `demo` document and need no account.
+
+MongoDB collections: `operations`, `counters`, `users`, `documents`, `metrics` (a snapshot of the server counters every 60 s, `GET /api/metrics/history`).
+
 ## Server API
 
-Socket.IO events: `join {docId, replicaId, lastSeq?}` (ack: history after `lastSeq`), `op {op}` (ack `{ok, seq, duplicate}`), `cursor {itemId}`, `report {hash, opCount, pending, rttMs}`; server to clients: `op`, `presence {count, peers}`, `cursor`.
+Account endpoints use `Authorization: Bearer <token>`.
 
-HTTP: `GET /health`, `/api/stats`, `/api/events?after=N`, `/api/docs`, `/api/docs/:id/ops?after=N`, `/api/docs/:id/state` (document rebuilt from the log + SHA-256), `/api/docs/:id/clients`.
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me` | accounts |
+| `GET/POST /api/documents`, `GET/PATCH/DELETE /api/documents/:id` | documents (rename and delete: owner) |
+| `POST /api/documents/:id/members`, `DELETE /api/documents/:id/members/:userId` | share by email (owner) |
+| `PUT /api/documents/:id/link`, `POST /api/documents/:id/join` | share link: turn on/off/regenerate (owner), use it (any signed-in user) |
+| `POST /api/documents/:id/compact` | log compaction (owner) |
+| Socket `join {docId, replicaId, lastSeq}` / `op` / `cursor` | real-time sync. The replica id of an account document must start with your user id. |
 
-Server rules: IDs and operation shapes are validated, the operation's replica must equal the joined replica (no spoofing), 10k-character cap, 500 operations per second per socket, duplicates are acknowledged but not re-broadcast.
+The older `/api/stats`, `/api/events`, `/api/docs...` endpoints describe the open demo documents only; account documents are hidden from them.
 
 ## Known limits (future work)
 
-Tombstones are never garbage-collected; cell and item text are whole-value last-writer-wins (not character-level rich text); move operations are not supported; synchronization goes through the server (no peer-to-peer).
+* Tombstoned elements are never physically removed (other operations may still use them as their insertion point); compaction only removes superseded writes. Removing tombstones safely needs every replica to confirm it has seen the delete.
+* Cell and item text are whole-value last-writer-wins, not character-level rich text.
+* A move is a copy plus a tombstone, so edits that another user makes to the old copy at the same moment are not carried over to the new one.
+* Undo restores the value you replaced; if someone else changed the same cell in between, undo overwrites their value.
+* Synchronization goes through the server (no peer-to-peer). Set `JWT_SECRET` in production.
+* The MongoDB implementations of the new stores (`users`, `documents`, `metrics`) are covered by the memory-store tests; run the server with `MONGODB_URI` to use them.

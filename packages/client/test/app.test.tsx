@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MotionGlobalConfig } from 'framer-motion';
 
@@ -17,6 +17,7 @@ vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} discon
 
 import App from '../src/App';
 
+beforeEach(() => { window.location.hash = '#/demo'; });
 afterEach(cleanup);
 const tab = async (name: string) => { fireEvent.click(screen.getByRole('button', { name })); };
 
